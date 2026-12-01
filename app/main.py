@@ -18,6 +18,7 @@ import app.assignment_models
 from app.routers import self_introduction, course_theory
 import app.assignment_models
 import app.interview_models
+from app.routers import chatbot
 
 Base.metadata.create_all(bind=engine)
 
@@ -50,6 +51,7 @@ app.include_router(translation.router)
 app.include_router(courses.search_router)
 app.include_router(self_introduction.router)
 app.include_router(course_theory.router)
+app.include_router(chatbot.router)
 
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError):

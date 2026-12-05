@@ -1,3 +1,16 @@
+# FROM python:3.11-slim
+
+# WORKDIR /code
+# ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+# COPY requirements.txt .
+# RUN pip install --no-cache-dir -r requirements.txt
+
+# COPY app ./app
+
+# # Cloud Run provides $PORT
+# CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
+
 FROM python:3.11-slim
 
 WORKDIR /code
@@ -7,6 +20,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY scripts ./scripts
+COPY data ./data
 
 # Cloud Run provides $PORT
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]

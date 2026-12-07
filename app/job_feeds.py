@@ -156,7 +156,7 @@ def refresh(db,provider):
     if not rows: raise ValueError('Empty or unrecognized feed; keeping previous snapshot')
     rows=list({r['id']:r for r in rows if matches_canada(r)}.values())
     if not rows: raise ValueError('No confirmed Canada eligible rows')
-    ttl={'yubhub':48,'jobicy':4,'jobbank':24}[provider]
+    ttl={'yubhub':48,'jobicy':24,'jobbank':24}[provider]
     db.merge(CareerCache(key='canadafeed:v2:'+provider,value=rows,expires_at=datetime.now(timezone.utc)+timedelta(hours=ttl)))
     db.commit(); return len(rows)
 

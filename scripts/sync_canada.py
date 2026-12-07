@@ -1,6 +1,7 @@
 """Run from project root. Cron handles timing; no web server scheduler needed."""
 import argparse
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import tempfile
@@ -45,12 +46,29 @@ def wages():
         finally: tmp.unlink(missing_ok=True)
 
 
+# def main():
+#     parser=argparse.ArgumentParser(); parser.add_argument('provider',choices=['wages','yubhub','jobicy','jobbank']); args=parser.parse_args()
+#     if args.provider=='wages': wages(); return
+#     enabled={'yubhub':settings.YUBHUB_ENABLED,'jobicy':settings.JOBICY_ENABLED,'jobbank':bool(settings.JOBBANK_XML_URL)}
+#     if not enabled[args.provider]: print('Provider disabled'); return
+#     CareerCache.__table__.create(engine,checkfirst=True)
+#     with SessionLocal() as db: print(args.provider,refresh(db,args.provider))
+
+# if __name__=='__main__': main()
+
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('provider',choices=['wages','yubhub','jobicy','jobbank']); args=parser.parse_args()
     if args.provider=='wages': wages(); return
     enabled={'yubhub':settings.YUBHUB_ENABLED,'jobicy':settings.JOBICY_ENABLED,'jobbank':bool(settings.JOBBANK_XML_URL)}
     if not enabled[args.provider]: print('Provider disabled'); return
     CareerCache.__table__.create(engine,checkfirst=True)
-    with SessionLocal() as db: print(args.provider,refresh(db,args.provider))
-
-if __name__=='__main__': main()
+    with SessionLocal() as db:
+        try:
+            print(args.provider, refresh(db,args.provider))
+        except Exception as exc:
+            print(f'Refresh failed ({type(exc).__name__}): {exc}')
+            hit=db.get(CareerCache,'canadafeed:v2:'+args.provider)
+            if hit:
+                hit.expires_at=datetime.now(timezone.utc)+timedelta(hours=12)
+                db.commit()
+                print('Kept previous snapshot for 12 more hours.')

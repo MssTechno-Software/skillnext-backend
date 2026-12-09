@@ -46,16 +46,6 @@ def wages():
         finally: tmp.unlink(missing_ok=True)
 
 
-# def main():
-#     parser=argparse.ArgumentParser(); parser.add_argument('provider',choices=['wages','yubhub','jobicy','jobbank']); args=parser.parse_args()
-#     if args.provider=='wages': wages(); return
-#     enabled={'yubhub':settings.YUBHUB_ENABLED,'jobicy':settings.JOBICY_ENABLED,'jobbank':bool(settings.JOBBANK_XML_URL)}
-#     if not enabled[args.provider]: print('Provider disabled'); return
-#     CareerCache.__table__.create(engine,checkfirst=True)
-#     with SessionLocal() as db: print(args.provider,refresh(db,args.provider))
-
-# if __name__=='__main__': main()
-
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('provider',choices=['wages','yubhub','jobicy','jobbank']); args=parser.parse_args()
     if args.provider=='wages': wages(); return

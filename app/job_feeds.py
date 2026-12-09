@@ -4,16 +4,30 @@
 # from html import unescape
 # from urllib.parse import urlparse
 # import hashlib
+# import os
 # import re
+# import time
 # import httpx
 # from defusedxml import ElementTree as ET
 # from app.config import settings
 # from app.career_providers import CareerCache
 
 # YUBHUB_URL='https://feeds.yubhub.co/facet/country/canada.json'
+# # Tried in order; the first one that works is used. RSS is a fallback when the JSON endpoint returns HTTP 500.
+# YUBHUB_FALLBACK_URLS=['https://feeds.yubhub.co/facet/country/canada.rss']
 # JOBICY_URL='https://jobicy.com/jobs/feed'
 # JOBICY_JSON_URL='https://jobicy.com/api/jobs'
 # from app.job_salary import verify_salary
+
+# # ---- Tunables (override in .env) -------------------------------------------
+# # Jobicy's API returns at most 100 jobs per request, so we make one request per
+# # industry (plus one with no industry) and merge. Add/remove slugs as you like.
+# JOBICY_COUNT=min(int(os.getenv('JOBICY_COUNT','100')),100)
+# JOBICY_INDUSTRIES=[x.strip() for x in os.getenv('JOBICY_INDUSTRIES','dev,devops-sysadmin,engineering,data-science,marketing,sales,supporting,business,management,hr,finance,legal,design-multimedia,copywriting,admin,seller').split(',') if x.strip()]
+# JOBICY_DELAY=float(os.getenv('JOBICY_DELAY_SECONDS','1.5'))   # be polite to the API
+# FEED_MAX_BYTES=int(os.getenv('FEED_MAX_BYTES',str(60_000_000)))
+# # YubHub URL is already a Canada-only feed, so we trust it instead of re-filtering.
+# YUBHUB_TRUST_COUNTRY_FEED=os.getenv('YUBHUB_TRUST_COUNTRY_FEED','true').lower()=='true'
 
 # def clean(v, limit=300):
 #     return re.sub(r'\s+', ' ', unescape(re.sub(r'<[^>]*>', ' ', str(v or '')))).strip()[:limit] or None
@@ -119,44 +133,84 @@
 #         rows.append(r)
 #     return rows
 
+# CANADA_RE=re.compile(r"\b(canada|ontario|quebec|québec|british columbia|alberta|manitoba|saskatchewan|nova scotia|new brunswick|newfoundland|labrador|prince edward island|yukon|nunavut|northwest territories|toronto|vancouver|montreal|montréal|ottawa|calgary|edmonton|winnipeg|mississauga|brampton|hamilton|kitchener|waterloo|halifax|regina|saskatoon|quebec city|laval|markham|vaughan|burnaby|richmond hill|oakville|burlington|guelph|kelowna|fredericton|moncton|gatineau|sherbrooke|barrie|oshawa)\b|,\s*(on|qc|bc|ab|mb|sk|ns|nb|nl|pe|pei|yt|nt|nu)\b",re.I)
+
 # def matches_canada(r):
 #     loc=(r.get('location') or '').lower()
-#     return loc.strip() in ('ca','can') or loc.endswith(', ca') or bool(re.search(r'\b(canada|ontario|quebec|québec|british columbia|alberta|manitoba|saskatchewan|nova scotia|new brunswick|newfoundland|prince edward island|toronto|vancouver|montreal|montréal|ottawa|calgary|edmonton|winnipeg)\b',loc)) or (r.get('remote') is True and loc.strip() in ('worldwide','anywhere','global','remote worldwide'))
+#     return loc.strip() in ('ca','can') or loc.endswith(', ca') or bool(CANADA_RE.search(loc)) or (r.get('remote') is True and loc.strip() in ('worldwide','anywhere','global','remote worldwide','anywhere in the world'))
+
+# def _fetch(client,url,params=None,attempts=4):
+#     """GET with retries: provider 5xx/429/timeouts are often temporary."""
+#     last=None
+#     for i in range(attempts):
+#         try:
+#             with client.stream('GET',url,params=params,headers={'Accept':'application/json, application/xml, text/xml, */*'}) as response:
+#                 if response.status_code in (429,500,502,503,504):
+#                     last=httpx.HTTPStatusError(f'HTTP {response.status_code}',request=response.request,response=response)
+#                 else:
+#                     response.raise_for_status(); chunks=[]; size=0
+#                     for chunk in response.iter_bytes():
+#                         size+=len(chunk)
+#                         if size>FEED_MAX_BYTES: raise ValueError('Feed exceeds size limit')
+#                         chunks.append(chunk)
+#                     return b''.join(chunks)
+#         except (httpx.TransportError,httpx.TimeoutException) as exc:
+#             last=exc
+#         wait=5*(2**i)
+#         print(f'[fetch] {url} attempt {i+1}/{attempts} failed ({type(last).__name__}: {last}); retrying in {wait}s')
+#         time.sleep(wait)
+#     raise last
 
 # def refresh(db,provider):
+#     import json
 #     url={'yubhub':YUBHUB_URL,'jobicy':JOBICY_URL,'jobbank':settings.JOBBANK_XML_URL}[provider]
 #     if not safe_url(url): raise ValueError('HTTPS feed URL required')
-#     with httpx.Client(timeout=45,follow_redirects=True) as client:
-#         with client.stream('GET',url,params={'geo':'canada'} if provider=='jobicy' else None) as response:
-#             response.raise_for_status(); chunks=[]; size=0
-#             for chunk in response.iter_bytes():
-#                 size+=len(chunk)
-#                 if size>30_000_000: raise ValueError('Feed exceeds size limit')
-#                 chunks.append(chunk)
-#         content=b''.join(chunks)
-#     if provider=='yubhub':
-#         import json
-#         rows=normalize_yubhub(json.loads(content))
-#     else: rows=normalize_xml(content,provider)
-#     if provider=='jobicy':
-#         # Keep RSS coverage if optional JSON enrichment fails.
-#         try:
-#             response=httpx.get(JOBICY_JSON_URL,params={'geo':'canada','count':100},timeout=45,follow_redirects=True)
-#             response.raise_for_status()
-#             extra=normalize_jobicy_json(response.json())
+#     trusted=set()   # ids already filtered to Canada by the provider itself
+#     with httpx.Client(timeout=60,follow_redirects=True) as client:
+#         if provider=='yubhub':
+#             rows=None
+#             for u in [url]+YUBHUB_FALLBACK_URLS:
+#                 try:
+#                     content=_fetch(client,u)
+#                     rows=normalize_yubhub(json.loads(content)) if u.endswith('.json') else normalize_xml(content,"yubhub")
+#                     print(f'[yubhub] loaded from {u}')
+#                     break
+#                 except (httpx.HTTPError,ValueError,TypeError) as exc:
+#                     print(f'[yubhub] {u} failed: {type(exc).__name__} {exc}')
+#             if rows is None: raise ValueError('All YubHub feed URLs failed; keeping previous snapshot')
+#             if YUBHUB_TRUST_COUNTRY_FEED: trusted.update(r['id'] for r in rows)
+#         else:
+#             content=_fetch(client,url,{'geo':'canada'} if provider=='jobicy' else None)
+#             rows=normalize_xml(content,provider)
+#         print(f'[{provider}] main feed rows: {len(rows)}')
+
+#         if provider=='jobicy':
+#             # One call per industry (+ one unfiltered) because each call is capped at 100 jobs.
 #             merged={r['id']:r for r in rows}
-#             for r in extra:
-#                 if r['id'] not in merged: merged[r['id']]=r
-#                 elif r.get('salary_currency'):
-#                     merged[r['id']].update({k:r[k] for k in ('salary_currency','salary_period','salary_min','salary_max')})
+#             for industry in [None]+JOBICY_INDUSTRIES:
+#                 params={'geo':'canada','count':JOBICY_COUNT}
+#                 if industry: params['industry']=industry
+#                 try:
+#                     extra=normalize_jobicy_json(json.loads(_fetch(client,JOBICY_JSON_URL,params)))
+#                 except (httpx.HTTPError,ValueError,TypeError) as exc:
+#                     print(f'[jobicy] industry={industry or "all"} skipped: {type(exc).__name__}')
+#                     time.sleep(JOBICY_DELAY); continue
+#                 new=0
+#                 for r in extra:
+#                     trusted.add(r['id'])          # API already filtered with geo=canada
+#                     if r['id'] not in merged: merged[r['id']]=r; new+=1
+#                     elif r.get('salary_currency'):
+#                         merged[r['id']].update({k:r[k] for k in ('salary_currency','salary_period','salary_min','salary_max')})
+#                 print(f'[jobicy] industry={industry or "all"}: {len(extra)} returned, {new} new')
+#                 time.sleep(JOBICY_DELAY)
 #             rows=list(merged.values())
-#         except (httpx.HTTPError,ValueError,TypeError) as exc:
-#             print('Jobicy JSON salary enrichment unavailable:',type(exc).__name__)
 
 #     if not rows: raise ValueError('Empty or unrecognized feed; keeping previous snapshot')
-#     rows=list({r['id']:r for r in rows if matches_canada(r)}.values())
+#     before=len({r['id'] for r in rows})
+#     rows=list({r['id']:r for r in rows if r['id'] in trusted or matches_canada(r)}.values())
+#     print(f'[{provider}] unique: {before}, kept after Canada check: {len(rows)}')
 #     if not rows: raise ValueError('No confirmed Canada eligible rows')
-#     ttl={'yubhub':48,'jobicy':24,'jobbank':24}[provider]
+#     ttl={'yubhub':168,'jobicy':4,'jobbank':24}[provider]
 #     db.merge(CareerCache(key='canadafeed:v2:'+provider,value=rows,expires_at=datetime.now(timezone.utc)+timedelta(hours=ttl)))
 #     db.commit(); return len(rows)
 
@@ -309,53 +363,27 @@ def matches_canada(r):
     loc=(r.get('location') or '').lower()
     return loc.strip() in ('ca','can') or loc.endswith(', ca') or bool(CANADA_RE.search(loc)) or (r.get('remote') is True and loc.strip() in ('worldwide','anywhere','global','remote worldwide','anywhere in the world'))
 
-def _fetch(client,url,params=None,retries=3):
-    last=None
-    for attempt in range(1,retries+1):
-        try:
-            with client.stream('GET',url,params=params) as response:
-                response.raise_for_status(); chunks=[]; size=0
-                for chunk in response.iter_bytes():
-                    size+=len(chunk)
-                    if size>FEED_MAX_BYTES: raise ValueError('Feed exceeds size limit')
-                    chunks.append(chunk)
-            return b''.join(chunks)
-        except (httpx.HTTPStatusError,httpx.TransportError) as exc:
-            last=exc
-            code=getattr(getattr(exc,'response',None),'status_code',None)
-            if code is not None and code<500 and code!=429: raise   # client errors won't fix themselves
-            print(f'[fetch] attempt {attempt}/{retries} failed ({code or type(exc).__name__}) for {url}')
-            if attempt<retries: time.sleep(5*attempt)
-    raise last
-
-def _fetch_retry(client,url,params=None,attempts=3):
-    """Retry transient 5xx/timeouts with backoff (YubHub's big Canada feed sometimes returns 500)."""
+def _fetch(client,url,params=None,attempts=4):
+    """GET with retries: provider 5xx/429/timeouts are often temporary."""
     last=None
     for i in range(attempts):
-        try: return _fetch(client,url,params)
-        except (httpx.HTTPStatusError,httpx.TransportError) as exc:
+        try:
+            with client.stream('GET',url,params=params,headers={'Accept':'application/json, application/xml, text/xml, */*'}) as response:
+                if response.status_code in (429,500,502,503,504):
+                    last=httpx.HTTPStatusError(f'HTTP {response.status_code}',request=response.request,response=response)
+                else:
+                    response.raise_for_status(); chunks=[]; size=0
+                    for chunk in response.iter_bytes():
+                        size+=len(chunk)
+                        if size>FEED_MAX_BYTES: raise ValueError('Feed exceeds size limit')
+                        chunks.append(chunk)
+                    return b''.join(chunks)
+        except (httpx.TransportError,httpx.TimeoutException) as exc:
             last=exc
-            code=getattr(getattr(exc,'response',None),'status_code',None)
-            if code is not None and code<500: raise      # 4xx will not fix itself
-            print(f'  retry {i+1}/{attempts} for {url}: {type(exc).__name__} {code or ""}')
-            time.sleep(3*(i+1))
+        wait=5*(2**i)
+        print(f'[fetch] {url} attempt {i+1}/{attempts} failed ({type(last).__name__}: {last}); retrying in {wait}s')
+        time.sleep(wait)
     raise last
-
-def normalize_yubhub_rss(content):
-    """YubHub RSS has no location tag; it is the text after '<strong>Company</strong> · ' in the description."""
-    root=ET.fromstring(content); rows=[]
-    for item in root.iter('item'):
-        f={c.tag.split('}')[-1].lower():(c.text or '').strip() for c in item}
-        desc=f.get('description','')
-        m=re.search(r'<strong>(.*?)</strong>\s*·\s*([^·<]*)(?:·\s*([^<]*))?',desc)
-        company,loc,mode=(m.group(1),m.group(2).strip(),(m.group(3) or '').strip().lower()) if m else (None,None,'')
-        title=f.get('title','')
-        if ' · ' in title: title=title.rsplit(' · ',1)[0]
-        mode=mode if mode in ('remote','hybrid','onsite') else None
-        r=row('yubhub',title,company,loc or 'Canada',f.get('link'),desc,f.get('pubdate'),None,True if mode=='remote' else False if mode=='onsite' else None,mode)
-        if r: rows.append(r)
-    if not rows: raise ValueError('No usable YubHub RSS jobs')
-    return rows
 
 def refresh(db,provider):
     import json
@@ -367,8 +395,8 @@ def refresh(db,provider):
             rows=None
             for u in [url]+YUBHUB_FALLBACK_URLS:
                 try:
-                    content=_fetch_retry(client,u)
-                    rows=normalize_yubhub(json.loads(content)) if u.endswith('.json') else normalize_yubhub_rss(content)
+                    content=_fetch(client,u)
+                    rows=normalize_yubhub(json.loads(content)) if u.endswith('.json') else normalize_xml(content,"yubhub")
                     print(f'[yubhub] loaded from {u}')
                     break
                 except (httpx.HTTPError,ValueError,TypeError) as exc:
@@ -376,7 +404,7 @@ def refresh(db,provider):
             if rows is None: raise ValueError('All YubHub feed URLs failed; keeping previous snapshot')
             if YUBHUB_TRUST_COUNTRY_FEED: trusted.update(r['id'] for r in rows)
         else:
-            content=_fetch_retry(client,url,{'geo':'canada'} if provider=='jobicy' else None)
+            content=_fetch(client,url,{'geo':'canada'} if provider=='jobicy' else None)
             rows=normalize_xml(content,provider)
         print(f'[{provider}] main feed rows: {len(rows)}')
 
@@ -410,10 +438,37 @@ def refresh(db,provider):
     db.merge(CareerCache(key='canadafeed:v2:'+provider,value=rows,expires_at=datetime.now(timezone.utc)+timedelta(hours=ttl)))
     db.commit(); return len(rows)
 
-def get_feed(db,provider,scope):
+# In-memory copy of each provider snapshot. Reading + JSON-decoding the snapshot from the database
+# (thousands of jobs, several MB) on every request was the main reason job search was slow.
+# The cron refresh script writes to the DB; this copy is re-read every FEED_MEMORY_SECONDS.
+FEED_MEMORY_SECONDS=int(os.getenv('FEED_MEMORY_SECONDS','300'))
+_MEMORY={}   # provider -> (monotonic time loaded, snapshot expiry, [(row, row expiry datetime|None), ...])
+
+def _load_feed(db,provider):
     hit=db.get(CareerCache,'canadafeed:v2:'+provider)
     if hit is None: raise ValueError('Initial synchronization required')
-    now=datetime.now(timezone.utc)
     expiry=hit.expires_at if hit.expires_at.tzinfo else hit.expires_at.replace(tzinfo=timezone.utc)
+    pairs=[(r,parsed_date(r.get('expires_at'))) for r in hit.value]
+    _MEMORY[provider]=(time.monotonic(),expiry,pairs)
+    return expiry,pairs
+
+def get_feed(db,provider,scope):
+    now=datetime.now(timezone.utc)
+    cached=_MEMORY.get(provider)
+    if cached and time.monotonic()-cached[0]<FEED_MEMORY_SECONDS and cached[1]>now:
+        expiry,pairs=cached[1],cached[2]
+    else:
+        expiry,pairs=_load_feed(db,provider)
     if expiry<=now: raise ValueError('Snapshot expired; refresh required')
-    return [r for r in hit.value if not parsed_date(r.get('expires_at')) or parsed_date(r['expires_at'])>now]
+    return [r for r,exp in pairs if exp is None or exp>now]
+
+def warm_feeds():
+    """Load every enabled snapshot into memory at start-up (called from app/main.py)."""
+    from app.database import SessionLocal
+    try:
+        with SessionLocal() as db:
+            for name,enabled in (('yubhub',settings.YUBHUB_ENABLED),('jobicy',settings.JOBICY_ENABLED),('jobbank',bool(settings.JOBBANK_XML_URL))):
+                if enabled:
+                    try: _load_feed(db,name)
+                    except Exception: pass
+    except Exception: pass

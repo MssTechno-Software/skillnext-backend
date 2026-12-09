@@ -1,4 +1,3 @@
-
 import re
 from typing import Annotated, Literal, Union
 import re
@@ -73,6 +72,18 @@ RegisterRequest = Annotated[
     Union[StudentRegister, TeacherRegister], Field(discriminator="role")
 ]
 
+class EmployerRegister(RegisterBase):
+    role: Literal["employer"]
+    designation: str = Field(min_length=1, max_length=150)
+    industry: str = Field(min_length=1, max_length=150)
+    company_size: str | None = Field(default=None, max_length=50)
+    company_website: str | None = Field(default=None, max_length=255)
+
+
+RegisterRequest = Annotated[
+    Union[StudentRegister, TeacherRegister, EmployerRegister],
+    Field(discriminator="role"),
+]
 
 class RegisterData(CamelModel):
     user_id: int
@@ -472,3 +483,152 @@ class CourseOverviewData(BaseModel):
     hidden_modules: int | None = None   # teacher only
     hidden_contents: int | None = None  # teacher only
     modules: list[ModuleOverview]
+
+
+class EmployerJobCreate(CamelModel):
+    job_type: Literal["job", "internship"]
+    role: str = Field(min_length=1, max_length=150)
+    location: str = Field(min_length=1, max_length=150)
+    work_mode: Literal["onsite", "remote", "hybrid"]
+    experience: str = Field(min_length=1, max_length=100)
+    salary_range: str | None = Field(default=None, max_length=100)
+    skills: str = Field(min_length=1)          # "Python, FastAPI, SQL"
+    questions: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("skills", mode="before")
+    @classmethod
+    def skills_to_csv(cls, v):
+        if isinstance(v, list):               # also accept ["Python","SQL"]
+            v = ",".join(str(s) for s in v)
+        return ",".join(s.strip() for s in str(v).split(",") if s.strip())
+
+    @field_validator("questions")
+    @classmethod
+    def clean_questions(cls, v):
+        return [q.strip() for q in v if q and q.strip()]
+
+class InviteCreate(CamelModel):
+    student_ids: list[int] = Field(min_length=1, max_length=100)
+
+class AnswerItem(CamelModel):
+    question_id: int
+    answer: str = Field(min_length=1, max_length=5000)
+
+
+class AcceptInviteRequest(CamelModel):
+    answers: list[AnswerItem] = Field(default_factory=list)   # empty = step 1
+
+class AnswerIn(CamelModel):
+    question_id: int
+    answer: str = Field(min_length=1, max_length=5000)
+
+
+class AcceptInviteRequest(CamelModel):
+    answers: list[AnswerIn] = []
+
+
+# ====================== Chat messaging + interview invitations ======================
+
+InterviewMode = Literal["online", "in_person", "phone"]
+InterviewStatus = Literal["pending", "accepted", "declined", "cancelled"]
+
+
+class ChatUserOut(CamelModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    first_name: str
+    last_name: str
+    role: str
+    institution: str
+
+
+class SendMessageRequest(CamelModel):
+    recipient_id: int
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class InterviewInvitationCreate(CamelModel):
+    candidate_id: int
+    job_id: int | None = None
+    title: str = Field(min_length=1, max_length=255)
+    message: str | None = Field(default=None, max_length=2000)
+    scheduled_at: datetime
+    duration_minutes: int = Field(default=30, ge=5, le=480)
+    mode: InterviewMode
+    meeting_link: str | None = Field(default=None, max_length=500)
+    location: str | None = Field(default=None, max_length=255)
+
+    _clean = field_validator("message", "meeting_link", "location", mode="before")(
+        _blank_to_none
+    )
+
+    @model_validator(mode="after")
+    def check_mode_fields(self):
+        if self.mode == "online" and not self.meeting_link:
+            raise ValueError("meetingLink is required for an online interview")
+        if self.mode == "in_person" and not self.location:
+            raise ValueError("location is required for an in-person interview")
+        return self
+
+
+class InterviewRespond(CamelModel):
+    action: Literal["accept", "decline"]
+    note: str | None = Field(default=None, max_length=1000)
+
+    _clean = field_validator("note", mode="before")(_blank_to_none)
+
+
+class InterviewCancel(CamelModel):
+    note: str | None = Field(default=None, max_length=1000)
+
+    _clean = field_validator("note", mode="before")(_blank_to_none)
+
+
+class InterviewInvitationOut(CamelModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    employer: ChatUserOut
+    candidate: ChatUserOut
+    job_id: int | None
+    title: str
+    message: str | None
+    scheduled_at: datetime
+    duration_minutes: int
+    mode: str
+    meeting_link: str | None
+    location: str | None
+    status: str
+    response_note: str | None
+    created_at: datetime
+    responded_at: datetime | None
+    conversation_id: int | None = None  # filled in when the invitation is created
+
+
+class ChatMessageOut(CamelModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    conversation_id: int
+    sender_id: int
+    message_type: str  # text | interview_invitation | interview_update
+    body: str | None
+    invitation: InterviewInvitationOut | None = None
+    created_at: datetime
+    read_at: datetime | None
+
+
+class ConversationOut(CamelModel):
+    id: int
+    other_user: ChatUserOut
+    last_message: ChatMessageOut | None
+    unread_count: int
+    last_message_at: datetime
+
+
+class MessageListData(CamelModel):
+    conversation_id: int
+    other_user: ChatUserOut
+    messages: list[ChatMessageOut]  # oldest first
+    has_more: bool

@@ -12,6 +12,19 @@ router = APIRouter(prefix="/api/profile", tags=["profile"])
 
 STUDENT_FIELDS = {"education_level", "course", "study_year"}
 TEACHER_FIELDS = {"department", "subject", "designation"}
+EMPLOYER_FIELDS = {"designation", "industry", "company_size", "company_website"}
+
+ROLE_FIELDS = {
+    "student": STUDENT_FIELDS,
+    "teacher": TEACHER_FIELDS,
+    "employer": EMPLOYER_FIELDS,
+}
+ROLE_PROFILE_ATTR = {
+    "student": "student_profile",
+    "teacher": "teacher_profile",
+    "employer": "employer_profile",
+}
+NULLABLE_FIELDS = {"study_year", "company_size", "company_website"}
 
 
 def _error(code: int, message: str) -> JSONResponse:
@@ -42,6 +55,11 @@ class ProfileUpdate(CamelModel):
     department: str | None = Field(default=None, min_length=1, max_length=150)
     subject: str | None = Field(default=None, min_length=1, max_length=150)
     designation: str | None = Field(default=None, min_length=1, max_length=150)
+
+    # employer only
+    industry: str | None = Field(default=None, min_length=1, max_length=150)
+    company_size: str | None = Field(default=None, max_length=50)
+    company_website: str | None = Field(default=None, max_length=255)
 
     @field_validator("phone")
     @classmethod
@@ -90,6 +108,18 @@ def _serialize(user: User) -> dict:
                 "designation": tp.designation,
             }
         )
+
+        ep = user.employer_profile
+
+    if user.role == "employer" and ep:
+        data.update(
+            {
+                "designation": ep.designation,
+                "industry": ep.industry,
+                "companySize": ep.company_size,
+                "companyWebsite": ep.company_website,
+            }
+        )
     return data
 
 
@@ -108,22 +138,18 @@ def update_profile(
 ):
     changes = payload.model_dump(exclude_unset=True)
 
-    # Explicit null is only allowed for study_year
+    # Explicit null is only allowed for nullable columns
     for key, value in changes.items():
-        if value is None and key != "study_year":
+        if value is None and key not in NULLABLE_FIELDS:
             return _error(422, f"{key} cannot be null.")
 
-    allowed_role_fields = STUDENT_FIELDS if current_user.role == "student" else TEACHER_FIELDS
-    other_role_fields = TEACHER_FIELDS if current_user.role == "student" else STUDENT_FIELDS
-    bad = sorted(set(changes) & other_role_fields)
+    allowed_role_fields = ROLE_FIELDS.get(current_user.role, set())
+    all_role_fields = STUDENT_FIELDS | TEACHER_FIELDS | EMPLOYER_FIELDS
+    bad = sorted((set(changes) & all_role_fields) - allowed_role_fields)
     if bad:
         return _error(400, f"Fields not applicable to a {current_user.role}: {', '.join(bad)}")
 
-    profile = (
-        current_user.student_profile
-        if current_user.role == "student"
-        else current_user.teacher_profile
-    )
+    profile = getattr(current_user, ROLE_PROFILE_ATTR[current_user.role])
 
     for key, value in changes.items():
         if key in allowed_role_fields:

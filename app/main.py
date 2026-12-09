@@ -20,6 +20,7 @@
 # import app.interview_models
 # from app.routers import chatbot
 # from app.routers import jobs
+# import app.career_providers  # creates the career_cache table
 
 # Base.metadata.create_all(bind=engine)
 
@@ -82,6 +83,8 @@
 #         headers=getattr(exc, "headers", None),
 #     )
 
+import threading
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -139,6 +142,20 @@ app.include_router(self_introduction.router)
 app.include_router(course_theory.router)
 app.include_router(chatbot.router)
 app.include_router(jobs.router)
+
+
+def _warm_caches() -> None:
+    """Parse the wage CSV and load the job-feed snapshots once, so the first student request is fast."""
+    from app.canada_wages import warm
+    from app.job_feeds import warm_feeds
+    warm()
+    warm_feeds()
+
+
+@app.on_event("startup")
+def _startup_warm() -> None:
+    threading.Thread(target=_warm_caches, daemon=True).start()
+
 
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError):

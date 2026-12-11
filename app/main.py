@@ -56,6 +56,7 @@ app.include_router(self_introduction.router)
 app.include_router(course_theory.router)
 app.include_router(chatbot.router)
 app.include_router(jobs.router)
+app.include_router(chatbot.interview_router)
 
 
 def _warm_caches() -> None:

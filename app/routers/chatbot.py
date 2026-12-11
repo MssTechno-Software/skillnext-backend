@@ -76,7 +76,6 @@ from app.schemas import ApiResponse, CamelModel
 
 
 logger = logging.getLogger("chatbot")
-
 router = APIRouter(prefix="/api/chatbot", tags=["chatbot"])
 
 MODEL = "gpt-4o-mini"

@@ -4,6 +4,7 @@ from functools import lru_cache
 from sqlalchemy import select
 from app.models import Course, Enrollment
 
+
 # Conservative synonyms and adjacent technologies; not a claim of qualification.
 SKILLS = {
     'python': ('python','django','flask','fastapi'),

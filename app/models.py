@@ -485,3 +485,38 @@ class ChatMessage(Base):
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     invitation: Mapped[InterviewInvitation | None] = relationship()
+
+
+class JobShortlist(Base):
+    __tablename__ = "job_shortlists"
+    __table_args__ = (UniqueConstraint("job_id", "student_id", name="uq_job_shortlist"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("employer_jobs.id", ondelete="CASCADE"), index=True
+    )
+    student_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    shortlisted_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    student: Mapped[User] = relationship(foreign_keys=[student_id])
+
+
+class JobActiveStatus(Base):
+    __tablename__ = "job_active_status"
+
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("employer_jobs.id", ondelete="CASCADE"), primary_key=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

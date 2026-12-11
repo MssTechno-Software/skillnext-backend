@@ -924,3 +924,340 @@ def job_applicants(
             **_page_meta(total, page, page_size),
         },
     }
+
+
+# EMPLOYER: my job openings + shortlisting candidates
+#
+#   GET    /api/jobs/employer                              job openings posted by me
+#   POST   /api/jobs/employer/{job_id}/shortlist           shortlist candidates for a job
+#   GET    /api/jobs/employer/{job_id}/shortlisted         shortlisted candidates of a job
+#   DELETE /api/jobs/employer/{job_id}/shortlist/{student_id}   remove one from the shortlist
+# =====================================================================================
+from sqlalchemy.orm import selectinload
+from app.models import JobShortlist, JobActiveStatus  # noqa: E402  (creates the job_shortlists table)
+
+
+class ShortlistCreate(CamelModel):
+    student_ids: list[int] = Field(min_length=1, max_length=100)
+    note: str | None = Field(default=None, max_length=500)  # optional, applied to all of them
+
+
+def _my_job_or_404(db: Session, job_id: int, user: User):
+    job = db.get(EmployerJob, job_id)
+    if not job or job.employer_id != user.id:
+        return None
+    return job
+
+
+# ---- Employer: job openings posted by the current employer
+@router.get("/employer")
+def my_job_openings(
+    search: str | None = Query(None, max_length=100),
+    job_type: Literal["job", "internship"] | None = Query(None, alias="jobType"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50, alias="pageSize"),
+    user: User = Depends(require_role("employer")),
+    db: Session = Depends(get_db),
+):
+    conds = [EmployerJob.employer_id == user.id]
+    if job_type:
+        conds.append(EmployerJob.job_type == job_type)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        conds.append(or_(EmployerJob.role.ilike(term), EmployerJob.location.ilike(term),
+                         EmployerJob.skills.ilike(term)))
+
+    total = db.scalar(select(func.count(EmployerJob.id)).where(*conds)) or 0
+    jobs_ = db.scalars(
+        select(EmployerJob)
+        .where(*conds)
+        .options(selectinload(EmployerJob.questions))
+        .order_by(EmployerJob.created_at.desc(), EmployerJob.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+
+    ids = [j.id for j in jobs_]
+    invited, accepted, shortlisted = {}, {}, {}
+    if ids:
+        for jid, status_, n in db.execute(
+            select(JobInvite.job_id, JobInvite.status, func.count(JobInvite.id))
+            .where(JobInvite.job_id.in_(ids))
+            .group_by(JobInvite.job_id, JobInvite.status)
+        ):
+            invited[jid] = invited.get(jid, 0) + n
+            if status_ == "accepted":
+                accepted[jid] = n
+        shortlisted = dict(db.execute(
+            select(JobShortlist.job_id, func.count(JobShortlist.id))
+            .where(JobShortlist.job_id.in_(ids))
+            .group_by(JobShortlist.job_id)
+        ).all())
+
+    items = [
+        {
+            **_job_out(j),
+            "invitedCount": invited.get(j.id, 0),
+            "acceptedCount": accepted.get(j.id, 0),
+            "shortlistedCount": shortlisted.get(j.id, 0),
+        }
+        for j in jobs_
+    ]
+    return {"success": True, "data": {"items": items, **_page_meta(total, page, page_size)}}
+
+
+# ---- Employer: shortlist candidates for a job
+@router.post("/employer/{job_id}/shortlist", status_code=201)
+def shortlist_candidates(
+    job_id: int,
+    payload: ShortlistCreate,
+    user: User = Depends(require_role("employer")),
+    db: Session = Depends(get_db),
+):
+    job = _my_job_or_404(db, job_id, user)
+    if not job:
+        return _emp_error(404, "Job not found.")
+
+    requested = set(payload.student_ids)
+    valid = set(db.scalars(select(User.id).where(User.id.in_(requested), User.role == "student")))
+    already = set(db.scalars(
+        select(JobShortlist.student_id).where(
+            JobShortlist.job_id == job.id, JobShortlist.student_id.in_(valid)
+        )
+    ))
+    new = valid - already
+    note = payload.note.strip() if payload.note and payload.note.strip() else None
+    db.add_all([
+        JobShortlist(job_id=job.id, student_id=sid, shortlisted_by=user.id, note=note)
+        for sid in sorted(new)
+    ])
+    db.commit()
+
+    return {
+        "success": True,
+        "message": f"{len(new)} candidate(s) shortlisted.",
+        "data": {
+            "jobId": job.id,
+            "shortlisted": len(new),
+            "alreadyShortlisted": sorted(already),
+            "invalid": sorted(requested - valid),
+        },
+    }
+
+
+# ---- Employer: shortlisted candidates of a job
+@router.get("/employer/{job_id}/shortlisted")
+def shortlisted_candidates(
+    job_id: int,
+    search: str | None = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50, alias="pageSize"),
+    user: User = Depends(require_role("employer")),
+    db: Session = Depends(get_db),
+):
+    job = _my_job_or_404(db, job_id, user)
+    if not job:
+        return _emp_error(404, "Job not found.")
+
+    conds = [JobShortlist.job_id == job.id]
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        conds.append(or_(User.first_name.ilike(term), User.last_name.ilike(term),
+                         User.email.ilike(term), StudentProfile.course.ilike(term)))
+
+    def _joined(stmt):
+        return (
+            stmt.join(User, User.id == JobShortlist.student_id)
+            .outerjoin(StudentProfile, StudentProfile.user_id == User.id)
+            .where(*conds)
+        )
+
+    total = db.scalar(_joined(select(func.count(JobShortlist.id)))) or 0
+    rows = db.execute(
+        _joined(select(JobShortlist, User, StudentProfile))
+        .order_by(JobShortlist.created_at.desc(), JobShortlist.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+
+    ids = [u.id for _, u, _ in rows]
+    invites, perf, courses = {}, {}, defaultdict(list)
+    if ids:
+        invites = {
+            i.student_id: i for i in db.scalars(
+                select(JobInvite)
+                .where(JobInvite.job_id == job.id, JobInvite.student_id.in_(ids))
+                .options(selectinload(JobInvite.answers).selectinload(InviteAnswer.question))
+            )
+        }
+        perf = _performance(db, ids)
+        for sid, name in db.execute(
+            select(Enrollment.student_id, Course.full_name)
+            .join(Course, Course.id == Enrollment.course_id)
+            .where(Enrollment.student_id.in_(ids))
+        ):
+            courses[sid].append(name)
+
+    items = []
+    for sl, u, sp in rows:
+        inv = invites.get(u.id)
+        score, parts = perf.get(u.id, (None, {}))
+        items.append({
+            "shortlistId": sl.id,
+            "studentId": u.id,
+            "firstName": u.first_name,
+            "lastName": u.last_name,
+            "email": u.email,
+            "phone": u.phone,
+            "city": u.city,
+            "educationLevel": sp.education_level if sp else None,
+            "course": sp.course if sp else None,
+            "courses": courses.get(u.id, []),
+            "performanceScore": score,
+            "performanceBreakdown": parts,
+            "inviteStatus": inv.status if inv else None,
+            "answers": [
+                {"questionId": a.question_id, "question": a.question.question_text, "answer": a.answer}
+                for a in (inv.answers if inv else [])
+            ],
+            "note": sl.note,
+            "shortlistedAt": sl.created_at.isoformat() if sl.created_at else None,
+        })
+
+    return {
+        "success": True,
+        "data": {"job": {"id": job.id, "role": job.role}, "items": items,
+                 **_page_meta(total, page, page_size)},
+    }
+
+
+# ---- Employer: remove a candidate from the shortlist
+@router.delete("/employer/{job_id}/shortlist/{student_id}")
+def remove_from_shortlist(
+    job_id: int,
+    student_id: int,
+    user: User = Depends(require_role("employer")),
+    db: Session = Depends(get_db),
+):
+    job = _my_job_or_404(db, job_id, user)
+    if not job:
+        return _emp_error(404, "Job not found.")
+    row = db.scalar(select(JobShortlist).where(
+        JobShortlist.job_id == job.id, JobShortlist.student_id == student_id))
+    if not row:
+        return _emp_error(404, "This candidate is not shortlisted for the job.")
+    db.delete(row)
+    db.commit()
+    return {"success": True, "message": "Candidate removed from the shortlist."}
+
+
+# =====================================================================================
+# JOB STATUS (employer)  +  MY APPLIED JOBS (student)
+#
+#   PATCH /api/jobs/employer/{job_id}/status    employer switches one of his jobs active / inactive
+#   GET   /api/jobs/applied                     student: jobs I applied to + shortlisted or not
+#
+# "Applied" = the student accepted the employer's invite (and answered its questions), the same
+# rule GET /api/jobs/{job_id}/applicants uses. "shortlisted" = the employer shortlisted that
+# student for the job (POST /api/jobs/employer/{job_id}/shortlist); everyone else is
+# "not_shortlisted".
+# =====================================================================================
+class JobStatusUpdate(CamelModel):
+    is_active: bool  # JSON: {"isActive": false}
+
+
+# ---- Employer: make a job active / inactive
+@router.patch("/employer/{job_id}/status")
+def set_job_status(
+    job_id: int,
+    payload: JobStatusUpdate,
+    user: User = Depends(require_role("employer")),
+    db: Session = Depends(get_db),
+):
+    job = _my_job_or_404(db, job_id, user)
+    if not job:
+        return _emp_error(404, "Job not found.")
+    row = db.get(JobActiveStatus, job.id)
+    if row is None:
+        row = JobActiveStatus(job_id=job.id, is_active=payload.is_active, updated_by=user.id)
+        db.add(row)
+    else:
+        row.is_active = payload.is_active
+        row.updated_by = user.id
+    db.commit()
+    return {
+        "success": True,
+        "message": "Job activated." if payload.is_active else "Job deactivated.",
+        "data": {"jobId": job.id, "role": job.role, "isActive": payload.is_active},
+    }
+
+
+# ---- Student: jobs I applied to, with the shortlist result
+@router.get("/applied")
+def my_applied_jobs(
+    shortlist_status: Literal["shortlisted", "not_shortlisted"] | None = Query(None, alias="shortlistStatus"),
+    search: str | None = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50, alias="pageSize"),
+    user: User = Depends(require_role("student")),
+    db: Session = Depends(get_db),
+):
+    shortlisted_sq = select(JobShortlist.job_id).where(JobShortlist.student_id == user.id)
+    conds = [JobInvite.student_id == user.id, JobInvite.status == "accepted"]
+    if shortlist_status == "shortlisted":
+        conds.append(JobInvite.job_id.in_(shortlisted_sq))
+    elif shortlist_status == "not_shortlisted":
+        conds.append(JobInvite.job_id.not_in(shortlisted_sq))
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        conds.append(or_(EmployerJob.role.ilike(term), EmployerJob.location.ilike(term),
+                         EmployerJob.skills.ilike(term), User.institution.ilike(term)))
+
+    def _joined(stmt):
+        return (
+            stmt.join(EmployerJob, EmployerJob.id == JobInvite.job_id)
+            .join(User, User.id == EmployerJob.employer_id)  # the employer = company name
+            .where(*conds)
+        )
+
+    total = db.scalar(_joined(select(func.count(JobInvite.id)))) or 0
+    rows = db.execute(
+        _joined(select(JobInvite, EmployerJob, User.institution))
+        .order_by(JobInvite.responded_at.desc(), JobInvite.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+
+    ids = [job.id for _, job, _ in rows]
+    shortlisted_at, inactive_ids = {}, set()
+    if ids:
+        shortlisted_at = dict(db.execute(
+            select(JobShortlist.job_id, JobShortlist.created_at)
+            .where(JobShortlist.student_id == user.id, JobShortlist.job_id.in_(ids))
+        ).all())
+        inactive_ids = set(db.scalars(select(JobActiveStatus.job_id).where(
+            JobActiveStatus.job_id.in_(ids), JobActiveStatus.is_active.is_(False))))
+
+    items = []
+    for inv, job, company in rows:
+        is_short = job.id in shortlisted_at
+        when = shortlisted_at.get(job.id)
+        items.append({
+            "applicationId": inv.id,
+            "appliedAt": inv.responded_at.isoformat() if inv.responded_at else None,
+            "shortlistStatus": "shortlisted" if is_short else "not_shortlisted",
+            "isShortlisted": is_short,
+            "shortlistedAt": when.isoformat() if when else None,
+            "job": {
+                "id": job.id,
+                "role": job.role,
+                "company": company,
+                "jobType": job.job_type,
+                "location": job.location,
+                "workMode": job.work_mode,
+                "experience": job.experience,
+                "skills": [x.strip() for x in (job.skills or "").split(",") if x.strip()],
+                "isActive": job.id not in inactive_ids,
+            },
+        })
+    return {"success": True, "data": {"items": items, **_page_meta(total, page, page_size)}}
